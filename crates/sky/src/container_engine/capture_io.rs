@@ -386,4 +386,120 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.out).contains("read 262144 bytes"));
     }
+
+    // Requires an explicitly selected, already running WSL distribution.
+    // This exercises the same delete-on-close stdin file and capture loop used
+    // by OCI checks; the normal suite must not start a user's WSL instance.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires SKY_TEST_WSL_DISTRO and a running WSL distribution"]
+    fn wsl_binary_input_uses_the_oci_capture_path() {
+        let distro = std::env::var("SKY_TEST_WSL_DISTRO").expect("select WSL distribution");
+        let home = std::env::temp_dir().join(format!("sky-wsl-capture-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let bytes: Vec<u8> = (0..1024 * 1024).map(|n| (n * 37) as u8).collect();
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["--distribution", &distro, "--exec", "/bin/cat"]);
+        let result = capture(
+            cmd,
+            &[],
+            Some((&bytes, &home)),
+            Instant::now() + Duration::from_secs(20),
+            &AtomicBool::new(false),
+        );
+        std::fs::remove_dir(&home).unwrap();
+        let Capture::Exited(output) = result.unwrap() else {
+            panic!("WSL capture expired")
+        };
+        assert!(output.status.success());
+        assert_eq!(output.out, bytes);
+        assert!(output.err.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires SKY_TEST_WSL_DISTRO and a running WSL distribution"]
+    fn wsl_capture_preserves_streams_and_exit_status() {
+        let distro = std::env::var("SKY_TEST_WSL_DISTRO").expect("select WSL distribution");
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args([
+            "--distribution",
+            &distro,
+            "--exec",
+            "/bin/sh",
+            "-c",
+            "printf stdout_marker; printf stderr_marker >&2; exit 37",
+        ]);
+        let result = capture(
+            cmd,
+            &[],
+            None,
+            Instant::now() + Duration::from_secs(20),
+            &AtomicBool::new(false),
+        );
+        let Capture::Exited(output) = result.unwrap() else {
+            panic!("WSL capture expired")
+        };
+        assert_eq!(output.status.code(), Some(37));
+        assert_eq!(output.out, b"stdout_marker");
+        assert_eq!(output.err, b"stderr_marker");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires SKY_TEST_WSL_DISTRO and a running WSL distribution"]
+    fn wsl_capture_cancellation_ends_a_simple_linux_process() {
+        let distro = std::env::var("SKY_TEST_WSL_DISTRO").expect("select WSL distribution");
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args([
+            "--distribution",
+            &distro,
+            "--exec",
+            "/bin/sh",
+            "-c",
+            "printf '%s\\n' $$; exec /bin/sleep 8",
+        ]);
+        let cancelled = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            capture(
+                cmd,
+                &[],
+                None,
+                Instant::now() + Duration::from_secs(15),
+                &cancelled,
+            )
+        });
+        let Capture::Expired { out, .. } = result.unwrap() else {
+            panic!("expected cancellation")
+        };
+        let pid = std::str::from_utf8(&out)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let status = Command::new("wsl.exe")
+            .args([
+                "--distribution",
+                &distro,
+                "--exec",
+                "/bin/sh",
+                "-c",
+                "kill -0 \"$1\" 2>/dev/null",
+                "sky-wsl-test",
+                &pid.to_string(),
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "test process still exists or WSL probe failed"
+        );
+    }
 }

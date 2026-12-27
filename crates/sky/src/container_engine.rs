@@ -211,10 +211,28 @@ pub struct Engine {
     binary: PathBuf,
     endpoint: String,
     kind: String,
+    #[cfg(windows)]
+    wsl_distro: Option<String>,
 }
 
 impl Engine {
+    #[cfg(windows)]
+    pub fn wsl_distribution(&self) -> Option<&str> {
+        self.wsl_distro.as_deref()
+    }
+
+    #[cfg(windows)]
+    pub fn wsl_build_command(&self, config: &str) -> Result<Command, String> {
+        let distro = self.wsl_distro.as_deref().ok_or("WSL transport required")?;
+        wsl::docker_command(&self.binary, distro, &[], Some(config))
+    }
+
     pub fn command(&self) -> Command {
+        #[cfg(windows)]
+        if let Some(distro) = &self.wsl_distro {
+            return wsl::probe_command(&self.binary, distro, &[])
+                .expect("validated WSL distribution");
+        }
         let mut cmd = Command::new(&self.binary);
         cmd.env_clear();
         for name in [
@@ -258,8 +276,12 @@ impl Engine {
             .get("endpoint")
             .and_then(|v| v.as_str())
             .ok_or("Missing engine endpoint")?;
+        let transport = doc.get("transport").and_then(|v| v.as_str());
         #[cfg(unix)]
         {
+            if transport == Some("wsl") {
+                return Err("WSL transport requires Windows".into());
+            }
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let path = Path::new(
                 endpoint
@@ -276,13 +298,31 @@ impl Engine {
             }
         }
         #[cfg(windows)]
-        if endpoint != "npipe:////./pipe/dockerDesktopLinuxEngine" || kind != "docker" {
-            return Err("Windows requires the Docker Desktop Linux engine pipe".into());
-        }
+        let wsl_distro = if transport == Some("wsl") {
+            let distro = doc
+                .get("wsl_distro")
+                .and_then(|v| v.as_str())
+                .filter(|name| wsl::valid_distribution(name))
+                .ok_or("Invalid WSL distribution")?;
+            if kind != "docker"
+                || endpoint != "unix:///var/run/docker.sock"
+                || binary.canonicalize().ok() != Some(wsl::binary()?)
+            {
+                return Err("Invalid WSL Docker transport".into());
+            }
+            Some(distro.to_owned())
+        } else {
+            if endpoint != "npipe:////./pipe/dockerDesktopLinuxEngine" || kind != "docker" {
+                return Err("Windows requires the Docker Desktop Linux engine pipe".into());
+            }
+            None
+        };
         Ok(Self {
             binary,
             kind: kind.into(),
             endpoint: endpoint.into(),
+            #[cfg(windows)]
+            wsl_distro,
         })
     }
 }
@@ -302,6 +342,9 @@ enum Capture {
 
 mod capture_io;
 use capture_io::capture;
+
+#[cfg(windows)]
+pub mod wsl;
 
 /// Capture for engine operations whose partial output is irrelevant on
 /// deadline expiry; the caller classifies ROW_TIMEOUT versus budget
@@ -337,7 +380,7 @@ pub fn provision(
     if !valid_image(image) {
         return Err("Use an immutable image ID or repository@sha256:digest".into());
     }
-    let mut doc = object(vec![
+    let doc = object(vec![
         ("engine", crate::json::JsonValue::String(kind.into())),
         (
             "binary",
@@ -351,6 +394,26 @@ pub fn provision(
         ("endpoint", crate::json::JsonValue::String(endpoint.into())),
         ("image", crate::json::JsonValue::String(image.into())),
     ]);
+    provision_profile(doc, image, pull)
+}
+
+/// Provision an image using an existing validated transport profile.
+pub fn provision_profile(
+    mut doc: crate::json::JsonValue,
+    image: &str,
+    pull: bool,
+) -> Result<crate::json::JsonValue, String> {
+    if !matches!(doc, crate::json::JsonValue::Object(_)) {
+        return Err("Invalid OCI profile".into());
+    }
+    if !valid_image(image) {
+        return Err("Use an immutable image ID or repository@sha256:digest".into());
+    }
+    set_field(
+        &mut doc,
+        "image",
+        crate::json::JsonValue::String(image.into()),
+    );
     let engine = Engine::load(&doc)?;
     let cancel = AtomicBool::new(false);
     let end = Instant::now() + Duration::from_secs(600);

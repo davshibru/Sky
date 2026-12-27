@@ -125,6 +125,7 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
                 "project",
                 "engine",
                 "engine-endpoint",
+                "wsl-distro",
                 "reasoning-effort",
                 "effort",
                 "model-turn-seconds",
@@ -135,7 +136,7 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
         },
         "doctor" => CommandSpec {
             booleans: &["check-model"],
-            values: &["base", "project"],
+            values: &["base", "project", "wsl-distro"],
             positional_run: false,
         },
         "config" => CommandSpec {
@@ -550,6 +551,7 @@ engine options:
                                on an already configured OCI installation
   --pull-image                 pull the immutable image
   --engine-endpoint ENDPOINT   local engine socket/pipe
+  --wsl-distro NAME            use Docker Engine in the selected WSL distribution (Windows)
   --python PATH                Python used by host/native checks
 "#
         }
@@ -569,11 +571,12 @@ can cut a reply short and surface as OUTPUT_LIMIT.
 "#
         }
         "doctor" => {
-            r#"usage: sky-rs doctor [-h] [--base DIR] [--project DIR] [--check-model]
+            r#"usage: sky-rs doctor [-h] [--base DIR] [--project DIR] [--check-model] [--wsl-distro NAME]
 
 Verify installation integrity, configured isolation, disk space and credential
 presence. Pass --project DIR to verify the OCI image resolved for that project.
 --check-model sends one bounded completion and may use quota.
+--wsl-distro checks WSL Docker connectivity only; omit it for full configured isolation checks.
 "#
         }
         "run" => {

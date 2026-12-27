@@ -207,6 +207,43 @@ pub fn prepare(base: &Path, opts: &Opts) -> Result<i32, String> {
     let with_3d_tools = opts.flag("with-3d-tools");
     let plan = plan_manifests(|name| files.contains_key(name), unlocked)?;
     let node = plan.node;
+
+    #[cfg(windows)]
+    struct WslBuild {
+        _temporary: util::TempDir,
+        distro: String,
+        context: String,
+        iid: String,
+        config: String,
+    }
+    #[cfg(windows)]
+    let wsl_build = if let Some(distro) = cli.wsl_distribution() {
+        use sky::container_engine::wsl;
+        // The installed prefix has a restricted ACL; keep Buildx state outside
+        // the build context and inherit that boundary. No user Docker config is used.
+        super::install::verify(base)?;
+        let temporary = util::TempDir::new_in(base)?;
+        let config = wsl::linux_path(distro, temporary.path())?;
+        let parent = wsl::linux_path(distro, out.parent().ok_or("Invalid output parent")?)?;
+        let context = wsl::linux_path(distro, &out)?;
+        let iid = wsl::linux_path(distro, &out.join("build.iid"))?;
+        wsl::check_directory(distro, &config, true)?;
+        wsl::check_directory(distro, &parent, true)?;
+        if Path::new(&context).parent() != Some(Path::new(&parent))
+            || Path::new(&iid) != Path::new(&context).join("build.iid")
+        {
+            return Err("WSL build paths do not resolve consistently".into());
+        }
+        Some(WslBuild {
+            _temporary: temporary,
+            distro: distro.into(),
+            context,
+            iid,
+            config,
+        })
+    } else {
+        None
+    };
     fs::create_dir(&out).map_err(|e| e.to_string())?;
     util::set_mode(&out, 0o700)?;
     // create_dir is exclusive, so everything under `out` belongs to this run
@@ -218,6 +255,10 @@ pub fn prepare(base: &Path, opts: &Opts) -> Result<i32, String> {
         tag: None,
         keep: false,
     };
+    #[cfg(windows)]
+    if let Some(wsl) = &wsl_build {
+        sky::container_engine::wsl::check_directory(&wsl.distro, &wsl.context, true)?;
+    }
     let src = out.join("source");
     util::ensure_dir(&src, 0o700)?;
     for (name, snap) in files {
@@ -327,11 +368,19 @@ pub fn prepare(base: &Path, opts: &Opts) -> Result<i32, String> {
     }
     let log = options.open(&log_path).map_err(|e| e.to_string())?;
     let iid_file = out.join("build.iid");
-    let status = cli
-        .command()
+    let mut command = cli.command();
+    let mut build_iid = iid_file.as_os_str();
+    let mut build_context = out.as_os_str();
+    #[cfg(windows)]
+    if let Some(wsl) = &wsl_build {
+        command = cli.wsl_build_command(&wsl.config)?;
+        build_iid = std::ffi::OsStr::new(&wsl.iid);
+        build_context = std::ffi::OsStr::new(&wsl.context);
+    }
+    let status = command
         .args(["build", "--pull=false", "--iidfile"])
-        .arg(&iid_file)
-        .arg(&out)
+        .arg(build_iid)
+        .arg(build_context)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
@@ -408,6 +457,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_profile_fails_before_output_or_cli() {
+        let tmp = util::TempDir::new().unwrap();
+        let runtime = tmp.path().join("runtime");
+        util::ensure_dir(&runtime, 0o700).unwrap();
+        util::write_new(
+            &runtime.join("engine.json"),
+            br#"{"transport":"wsl"}"#,
+            0o600,
+        )
+        .unwrap();
+        let output = tmp.path().join("must-not-exist");
+        let mut opts = Opts::default();
+        opts.values
+            .insert("output".into(), vec![output.to_string_lossy().into_owned()]);
+        let error = prepare(tmp.path(), &opts).unwrap_err();
+        assert!(error.contains("Invalid OCI kind"));
+        assert!(!output.exists());
+        std::fs::write(runtime.join("engine.json"), br#"{"transport":"other"}"#).unwrap();
+        let other_error = prepare(tmp.path(), &opts).unwrap_err();
+        assert!(!other_error.contains("prepare-image is not supported for WSL"));
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn python_manifest_requires_lock_unless_unlocked() {
         assert!(plan_manifests(|f| f == "requirements.txt", false).is_err());
         let unlocked = plan_manifests(|f| f == "requirements.txt", true).unwrap();
@@ -438,5 +511,118 @@ mod tests {
             plan_manifests(|_| false, true).unwrap_err(),
             "Missing supported root dependency manifest"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires WSL Docker and a locally available pinned Python image reference"]
+    fn wsl_prepare_image_end_to_end() {
+        let distro = std::env::var("SKY_TEST_WSL_DISTRO").unwrap();
+        let image = std::env::var("SKY_TEST_WSL_IMAGE_REF").unwrap();
+        let temp = util::TempDir::new().unwrap();
+        let base = temp.path().join("install");
+        super::super::install::install(&base, None).unwrap();
+        let mut setup = Opts::default();
+        for (key, value) in [
+            ("engine", "docker"),
+            ("wsl-distro", distro.as_str()),
+            ("image", image.as_str()),
+            ("provider", "loopback-responses"),
+            ("base-url", "http://127.0.0.1:9/v1"),
+            ("model", "fixture"),
+            ("key-env", "SKY_WSL_TEST_KEY"),
+        ] {
+            setup.values.insert(key.into(), vec![value.into()]);
+        }
+        super::super::config::setup(&base, &setup).unwrap();
+        let doc = sky::json::parse_control(
+            &sky::contract::read_control_file(&base.join("runtime/engine.json")).unwrap(),
+        )
+        .unwrap();
+        let engine = sky::container_engine::Engine::load(&doc).unwrap();
+        let mut random = [0u8; 16];
+        sky::secutil::fill_random(&mut random).unwrap();
+        let nonce = sky::sha256::hex(&random);
+        let tag = format!("sky-wsl-preptest:{nonce}");
+        let project = temp.path().join("Проект & тест");
+        let output = temp.path().join("Результат & тест");
+        util::ensure_dir(&project, 0o700).unwrap();
+        util::write_new(&project.join("requirements.lock"), b"", 0o600).unwrap();
+        util::write_new(&project.join("fixture.py"), nonce.as_bytes(), 0o600).unwrap();
+        let mut opts = Opts::default();
+        for (key, value) in [
+            ("project", project.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("tag", tag.as_str()),
+        ] {
+            opts.values.insert(key.into(), vec![value.into()]);
+        }
+        let prepared = prepare(&base, &opts);
+        // Only delete our random tag when it resolves to the exact image
+        // recorded in this test's own evidence directory.
+        let evidence = std::fs::read_to_string(output.join("IMAGE.json"))
+            .ok()
+            .and_then(|s| sky::json::parse_control(&s).ok());
+        if let Some(expected) = evidence
+            .as_ref()
+            .and_then(|v| v.get("Id"))
+            .and_then(JsonValue::as_str)
+        {
+            if let Ok(observed) = inspect(&engine, &tag) {
+                if observed.get("Id").and_then(JsonValue::as_str) == Some(expected) {
+                    assert!(
+                        engine
+                            .command()
+                            .args(["image", "rm", &tag])
+                            .output()
+                            .unwrap()
+                            .status
+                            .success()
+                    );
+                }
+            }
+        }
+        assert_eq!(prepared.unwrap(), 0);
+        assert!(evidence.is_some());
+        assert!(!output.join("build.iid").exists());
+        assert!(
+            inspect(&engine, &tag).is_err(),
+            "test image tag was not cleaned up"
+        );
+        assert!(!std::fs::read_dir(&base).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sky-tmp-")
+        }));
+
+        let bad_project = temp.path().join("Ошибка проект");
+        let bad_output = temp.path().join("Ошибка результат");
+        util::ensure_dir(&bad_project, 0o700).unwrap();
+        util::write_new(
+            &bad_project.join("requirements.lock"),
+            b"@@invalid requirement@@\n",
+            0o600,
+        )
+        .unwrap();
+        let bad_tag = format!("sky-wsl-preptest-error:{nonce}");
+        let mut bad = Opts::default();
+        for (key, value) in [
+            ("project", bad_project.to_str().unwrap()),
+            ("output", bad_output.to_str().unwrap()),
+            ("tag", bad_tag.as_str()),
+        ] {
+            bad.values.insert(key.into(), vec![value.into()]);
+        }
+        assert!(prepare(&base, &bad).unwrap_err().contains("Build failed"));
+        assert!(inspect(&engine, &bad_tag).is_err());
+        assert!(!std::fs::read_dir(&base).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sky-tmp-")
+        }));
     }
 }

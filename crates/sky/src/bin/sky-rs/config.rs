@@ -536,6 +536,16 @@ fn chatgpt_catalog(base: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn setup(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
+    if opts.one("wsl-distro").is_some() {
+        if !cfg!(windows) || opts.one("engine") != Some("docker") {
+            return Err("--wsl-distro requires --engine docker on Windows".into());
+        }
+        if opts.one("project").is_some() || opts.one("engine-endpoint").is_some() {
+            return Err(
+                "--wsl-distro cannot be combined with --project or --engine-endpoint".into(),
+            );
+        }
+    }
     if let Some(project) = opts.one("project") {
         return setup_project_image(base, opts, project);
     }
@@ -639,8 +649,15 @@ fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<Js
         .and_then(JsonValue::as_str)
         .ok_or("Missing engine endpoint in base engine configuration")?;
 
-    let profile =
-        sky::container_engine::provision(kind, &binary, endpoint, image, opts.flag("pull-image"))?;
+    let profile = if base_engine.get("transport").and_then(JsonValue::as_str) == Some("wsl") {
+        sky::container_engine::provision_profile(
+            base_engine.clone(),
+            image,
+            opts.flag("pull-image"),
+        )?
+    } else {
+        sky::container_engine::provision(kind, &binary, endpoint, image, opts.flag("pull-image"))?
+    };
     inspect_image_architecture(
         sky::container_engine::Engine::load(&profile)?.command(),
         image,
@@ -673,6 +690,43 @@ fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<Js
         ("image_id", s(image_id)),
         ("profile", s(target.display().to_string())),
     ]))
+}
+
+fn provision_local_engine(kind: &str, opts: &Opts) -> Result<JsonValue, String> {
+    let binary = engine::find_executable(if cfg!(windows) {
+        if kind == "docker" {
+            "docker.exe"
+        } else {
+            "podman.exe"
+        }
+    } else {
+        kind
+    })
+    .ok_or("Container CLI not installed")?
+    .canonicalize()
+    .map_err(|e| e.to_string())?;
+    let endpoint = opts
+        .one("engine-endpoint")
+        .or_else(|| {
+            if kind == "docker" && cfg!(windows) {
+                Some("npipe:////./pipe/dockerDesktopLinuxEngine")
+            } else if kind == "docker" && cfg!(target_os = "linux") {
+                Some("unix:///var/run/docker.sock")
+            } else {
+                None
+            }
+        })
+        .ok_or("Specify --engine-endpoint unix:///absolute/path/to/local/socket")?;
+    let image = opts
+        .one("image")
+        .ok_or("Container setup requires --image repository@sha256:digest")?;
+    let profile =
+        sky::container_engine::provision(kind, &binary, endpoint, image, opts.flag("pull-image"))?;
+    inspect_image_architecture(
+        sky::container_engine::Engine::load(&profile)?.command(),
+        image,
+    )?;
+    util::parse_json(&profile.to_string())
 }
 
 fn setup_with_catalog(
@@ -749,45 +803,37 @@ fn setup_with_catalog(
 
     let engine_name = container.unwrap_or(if native { "native_macos" } else { "host" });
     let engine_doc = if let Some(kind) = container {
-        let binary = engine::find_executable(if cfg!(windows) {
-            if kind == "docker" {
-                "docker.exe"
-            } else {
-                "podman.exe"
-            }
+        #[cfg(windows)]
+        if let Some(distro) = opts.one("wsl-distro") {
+            let image = opts
+                .one("image")
+                .ok_or("Container setup requires --image repository@sha256:digest")?;
+            sky::container_engine::wsl::check_cli(distro)?;
+            let binary = sky::container_engine::wsl::binary()?;
+            let profile = obj(vec![
+                ("engine", s("docker")),
+                ("transport", s("wsl")),
+                ("wsl_distro", s(distro)),
+                (
+                    "binary",
+                    s(binary.to_str().ok_or("Invalid WSL executable path")?),
+                ),
+                ("endpoint", s("unix:///var/run/docker.sock")),
+            ]);
+            let profile =
+                sky::container_engine::provision_profile(profile, image, opts.flag("pull-image"))?;
+            inspect_image_architecture(
+                sky::container_engine::Engine::load(&profile)?.command(),
+                image,
+            )?;
+            profile
         } else {
-            kind
-        })
-        .ok_or("Container CLI not installed")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-        let endpoint = opts
-            .one("engine-endpoint")
-            .or_else(|| {
-                if kind == "docker" && cfg!(windows) {
-                    Some("npipe:////./pipe/dockerDesktopLinuxEngine")
-                } else if kind == "docker" && cfg!(target_os = "linux") {
-                    Some("unix:///var/run/docker.sock")
-                } else {
-                    None
-                }
-            })
-            .ok_or("Specify --engine-endpoint unix:///absolute/path/to/local/socket")?;
-        let image = opts
-            .one("image")
-            .ok_or("Container setup requires --image repository@sha256:digest")?;
-        let profile = sky::container_engine::provision(
-            kind,
-            &binary,
-            endpoint,
-            image,
-            opts.flag("pull-image"),
-        )?;
-        inspect_image_architecture(
-            sky::container_engine::Engine::load(&profile)?.command(),
-            image,
-        )?;
-        util::parse_json(&profile.to_string())?
+            provision_local_engine(kind, opts)?
+        }
+        #[cfg(not(windows))]
+        {
+            provision_local_engine(kind, opts)?
+        }
     } else {
         obj(vec![
             ("engine", s(engine_name)),
@@ -987,6 +1033,30 @@ pub(super) fn check_isolation(
 }
 
 pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
+    if let Some(distro) = opts.one("wsl-distro") {
+        if opts.one("project").is_some() || opts.flag("check-model") {
+            return Err("--wsl-distro cannot be combined with --project or --check-model".into());
+        }
+        #[cfg(windows)]
+        {
+            let version = sky::container_engine::wsl::probe(distro)?;
+            return Ok((
+                obj(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("wsl_docker_reachable", JsonValue::Bool(true)),
+                    ("docker_server_version", s(version)),
+                    ("isolation_checked", JsonValue::Bool(false)),
+                    ("container_cleanup_verified", JsonValue::Null),
+                ]),
+                0,
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = distro;
+            return Err("WSL Docker diagnostics require Windows".into());
+        }
+    }
     super::install::verify(base)?;
     let config = load(base)?;
     let availability = engine::detect();
@@ -1002,6 +1072,16 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
         None => base.join("runtime/engine.json"),
     };
     let resolved_image = engine::profile_image_id(&oci_profile);
+    let wsl_profile = sky::contract::read_control_file(&oci_profile)
+        .ok()
+        .and_then(|text| sky::json::parse_control(&text).ok())
+        .and_then(|doc| {
+            doc.get("transport")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some("wsl");
     let project_images = engine::project_bindings(base)?;
     let controller = config.provider_name == "controller";
     let agent = config.provider_name == "antigravity";
@@ -1074,6 +1154,10 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
         ok = false;
         util::set_field(&mut out, "engine_error", s(error));
     } else if matches!(selected, "podman" | "docker") {
+        if wsl_profile {
+            util::set_field(&mut out, "docker_available", JsonValue::Bool(true));
+            util::set_field(&mut out, "docker_transport", s("wsl"));
+        }
         util::set_field(
             &mut out,
             "container_cleanup_verified",
@@ -1381,6 +1465,246 @@ mod tests {
         opts.values.insert("project".into(), vec!["/tmp".into()]);
         let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
         assert!(err.contains("requires --image"));
+    }
+
+    #[test]
+    fn wsl_setup_rejects_non_docker_engine_before_installation_access() {
+        let mut opts = Opts::default();
+        opts.values
+            .insert("wsl-distro".into(), vec!["Ubuntu".into()]);
+        let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("requires --engine docker on Windows"));
+    }
+
+    #[test]
+    fn wsl_doctor_rejects_other_probe_modes_before_installation_access() {
+        let mut opts = Opts::default();
+        opts.values
+            .insert("wsl-distro".into(), vec!["Ubuntu".into()]);
+        opts.flags.insert("check-model".into());
+        let err = doctor(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("cannot be combined"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly selected WSL Docker and a locally installed pinned image"]
+    fn wsl_setup_and_full_doctor_use_a_disposable_install() {
+        let distro = std::env::var("SKY_TEST_WSL_DISTRO").unwrap();
+        let image = std::env::var("SKY_TEST_WSL_IMAGE_ID").unwrap();
+        assert!(std::env::var_os("SKY_WSL_TEST_KEY").is_some());
+        let tmp = util::TempDir::new().unwrap();
+        let base = tmp.path().join("install");
+        super::super::install::install(&base, None).unwrap();
+        let mut opts = Opts::default();
+        for (key, value) in [
+            ("engine", "docker"),
+            ("wsl-distro", distro.as_str()),
+            ("image", image.as_str()),
+            ("provider", "loopback-responses"),
+            ("base-url", "http://127.0.0.1:9/v1"),
+            ("model", "fixture"),
+            ("key-env", "SKY_WSL_TEST_KEY"),
+        ] {
+            opts.values.insert(key.into(), vec![value.into()]);
+        }
+        setup(&base, &opts).unwrap();
+        let profile = sky::contract::read_control_file(&base.join("runtime/engine.json")).unwrap();
+        let doc = sky::json::parse_control(&profile).unwrap();
+        assert_eq!(
+            doc.get("transport").and_then(JsonValue::as_str),
+            Some("wsl")
+        );
+        let mut diagnostic_opts = Opts::default();
+        diagnostic_opts
+            .values
+            .insert("wsl-distro".into(), vec![distro.clone()]);
+        let (diagnostic, diagnostic_code) = doctor(&base, &diagnostic_opts).unwrap();
+        assert_eq!(diagnostic_code, 0, "{diagnostic}");
+        assert_eq!(
+            diagnostic
+                .get("isolation_checked")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let (result, code) = doctor(&base, &Opts::default()).unwrap();
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(
+            result
+                .get("container_cleanup_verified")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            result.get("docker_transport").and_then(JsonValue::as_str),
+            Some("wsl")
+        );
+        let project = tmp.path().join("project");
+        util::ensure_dir(&project, 0o700).unwrap();
+        let mut project_opts = Opts::default();
+        project_opts.values.insert(
+            "project".into(),
+            vec![project.to_string_lossy().into_owned()],
+        );
+        project_opts
+            .values
+            .insert("image".into(), vec![image.clone()]);
+        setup(&base, &project_opts).unwrap();
+        let bound =
+            super::super::engine::resolve_oci_profile(&base, &project.canonicalize().unwrap())
+                .unwrap();
+        let bound_text = sky::contract::read_control_file(&bound).unwrap();
+        let bound_doc = sky::json::parse_control(&bound_text).unwrap();
+        assert_eq!(
+            bound_doc.get("transport").and_then(JsonValue::as_str),
+            Some("wsl")
+        );
+        let (project_doctor, project_code) = doctor(&base, &project_opts).unwrap();
+        assert_eq!(project_code, 0, "{project_doctor}");
+        let workspace = tmp.path().join("workspace");
+        let scratch = tmp.path().join("scratch");
+        util::ensure_dir(&workspace, 0o700).unwrap();
+        util::ensure_dir(&scratch, 0o700).unwrap();
+        util::write_new(&workspace.join("Привет.txt"), b"fixture bytes", 0o600).unwrap();
+        let paths = sky::command::CommandPaths {
+            workspace: workspace.clone(),
+            scratch,
+            extra_read: Vec::new(),
+        };
+        let row = sky::sealed::PolicyRow {
+            id: "wsl-test".into(),
+            argv: vec!["cat".into(), "Привет.txt".into()],
+            cwd: ".".into(),
+            timeout: 30,
+        };
+        let receipt = sky::container_engine::execute_profile(
+            &row,
+            &paths,
+            &AtomicBool::new(false),
+            sky::model_client::Deadline::Unlimited,
+            &base.join("runtime/engine.json"),
+        )
+        .unwrap();
+        assert_eq!(receipt.exit_code, Some(0), "{receipt:?}");
+        assert_eq!(receipt.stdout, "fixture bytes");
+        assert_eq!(
+            std::fs::read(workspace.join("Привет.txt")).unwrap(),
+            b"fixture bytes"
+        );
+
+        // A separate test-owned container must survive both Sky checks below.
+        struct Sentinel<'a> {
+            engine: &'a sky::container_engine::Engine,
+            id: String,
+            removed: bool,
+        }
+        impl Drop for Sentinel<'_> {
+            fn drop(&mut self) {
+                if !self.removed {
+                    let _ = self.engine.command().args(["rm", "-f", &self.id]).output();
+                }
+            }
+        }
+        let engine = sky::container_engine::Engine::load(&doc).unwrap();
+        let mut nonce = [0u8; 16];
+        sky::secutil::fill_random(&mut nonce).unwrap();
+        let sentinel_name = format!("sky-wsl-fixture-{}", sky::sha256::hex(&nonce));
+        let created = engine
+            .command()
+            .args([
+                "create",
+                "--name",
+                &sentinel_name,
+                "--pull=never",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user=65534:65534",
+                "--memory=64m",
+                "--pids-limit=32",
+                "--entrypoint=/bin/sh",
+                &image,
+                "-c",
+                "sleep 90",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let id = String::from_utf8(created.stdout).unwrap().trim().to_owned();
+        assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut sentinel = Sentinel {
+            engine: &engine,
+            id,
+            removed: false,
+        };
+        assert!(
+            engine
+                .command()
+                .args(["start", &sentinel.id])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let cancelled = AtomicBool::new(false);
+        let sleep_row = sky::sealed::PolicyRow {
+            id: "wsl-cancel".into(),
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: ".".into(),
+            timeout: 30,
+        };
+        let timeout_row = sky::sealed::PolicyRow {
+            timeout: 5,
+            argv: vec!["sh".into(), "-c".into(), "echo started; sleep 30".into()],
+            ..sleep_row.clone()
+        };
+        let timeout = sky::container_engine::execute_profile(
+            &timeout_row,
+            &paths,
+            &AtomicBool::new(false),
+            sky::model_client::Deadline::Unlimited,
+            &base.join("runtime/engine.json"),
+        )
+        .unwrap();
+        assert!(timeout.timed_out, "{timeout:?}");
+        assert!(timeout.stdout.contains("started"), "{timeout:?}");
+        let cancel_result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(4));
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            sky::container_engine::execute_profile(
+                &sleep_row,
+                &paths,
+                &cancelled,
+                sky::model_client::Deadline::Unlimited,
+                &base.join("runtime/engine.json"),
+            )
+        });
+        assert_eq!(cancel_result.unwrap_err(), "CANCELLED");
+        let observed = engine
+            .command()
+            .args(["inspect", "--format", "{{.State.Running}}", &sentinel.id])
+            .output()
+            .unwrap();
+        assert!(observed.status.success());
+        assert_eq!(observed.stdout, b"true\n");
+        assert!(
+            engine
+                .command()
+                .args(["rm", "-f", &sentinel.id])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        sentinel.removed = true;
     }
 }
 

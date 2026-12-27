@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import queue
+import re
 import subprocess
 import sys
 import tarfile
@@ -54,6 +55,21 @@ requirements='docs/fixture/requirements.md'
 env=dict(os.environ,SKY_TELEMETRY="off",CODEX_HOME=str(profile),SKY_API_KEY='fixture-only-no-provider-access')
 def report(step, **details):
     print(json.dumps({'step':step,**details}),flush=True)
+
+def wsl_owned_containers(distro):
+    # Read-only inventory; run this gate without concurrent Sky jobs on the daemon.
+    wsl = Path(os.environ['SystemRoot'])/'System32'/'wsl.exe'
+    result = subprocess.run(
+        [str(wsl),'--distribution',distro,'--exec','/usr/bin/env','-i',
+         'HOME=/nonexistent','DOCKER_CONFIG=/nonexistent/.docker','PATH=/usr/bin:/bin',
+         '/usr/bin/docker','--host','unix:///var/run/docker.sock',
+         'ps','-aq','--no-trunc','--filter','label=sky.owner'],
+        env={'SystemRoot':os.environ['SystemRoot']},capture_output=True,check=True,timeout=30,
+    )
+    ids = result.stdout.decode('ascii').splitlines()
+    assert all(re.fullmatch(r'[0-9a-f]{64}', cid) for cid in ids), ids
+    return set(ids)
+
 def command(args, *, environ=env, code=0):
     result=subprocess.run([str(a) for a in args],env=environ,capture_output=True,text=True,encoding='utf-8',timeout=75)
     if result.returncode != code:
@@ -148,12 +164,16 @@ def local_provider():
 
 with local_provider() as provider:
     system=platform.system()
+    wsl_distro=os.environ.get('SKY_CI_WSL_DISTRO') if system == 'Windows' else None
+    owned_before=wsl_owned_containers(wsl_distro) if wsl_distro else None
     check='python3 -I -B -c "from pathlib import Path; assert Path(\'docs/fixture/answer.md\').read_text() == \'OK\'"'
     if system=='Darwin':
         engines=['--native-sandbox']
     else:
         image=sys.argv[3]
         engines=['--engine','docker','--image',image]
+        if wsl_distro:
+            engines += ['--wsl-distro', wsl_distro]
     sky('setup',*engines,'--base-url',f'http://127.0.0.1:{provider.server_port}/v1','--model','fixture')
     doctor=sky('doctor')
     assert doctor['ok'] and doctor['key_available'] and not requests
@@ -412,4 +432,8 @@ with local_provider() as provider:
         assert (Path(demo['result']['candidate'])/'sample.py').read_bytes() == b'VALUE = 7\n'
         assert len(demo_requests)==2
         report('windows-host-demo',candidate_verified=True,fixture_model_calls=len(demo_requests))
+if wsl_distro:
+    remaining=wsl_owned_containers(wsl_distro)-owned_before
+    assert not remaining, f'New Sky-owned containers remain after smoke: {sorted(remaining)}'
+    report('wsl-container-cleanup', no_new_owned_containers=True)
 report('pass', commit=commit)

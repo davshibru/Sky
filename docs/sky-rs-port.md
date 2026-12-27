@@ -155,9 +155,24 @@ On Linux you can also use Podman, or connect the worker to an API provider. Supp
 "$SKY" doctor
 ```
 
-`PINNED_IMAGE` must be `repository@sha256:<digest>` to pull; an already installed `sha256:<image-id>` works without `--pull-image`. Podman and macOS container users must also pass `--engine-endpoint unix:///absolute/path/to/socket`. Windows uses the Docker Desktop Linux engine pipe. Runtime checks use a disposable container and a streamed workspace archive, not a host bind mount. Networked `prepare-image` and privileged `prepare-engine --install-engine` are separate **operator-only** actions; neither runs on behalf of the worker. `--engine host` is not a sandbox: use it explicitly only for trusted checks.
+`PINNED_IMAGE` must be `repository@sha256:<digest>` to pull; an already installed `sha256:<image-id>` works without `--pull-image`. Podman and macOS container users must also pass `--engine-endpoint unix:///absolute/path/to/socket`. On Windows, Docker Desktop is the default; Docker Engine inside a selected WSL distribution can be selected explicitly as described below. Runtime checks use a disposable container and a streamed workspace archive, not a host bind mount. Networked `prepare-image` and privileged `prepare-engine --install-engine` are separate **operator-only** actions; neither runs on behalf of the worker. `--engine host` is not a sandbox: use it explicitly only for trusted checks.
 
 On Windows, pull the pinned image in a PowerShell session that has access to Docker Desktop. Once `docker image inspect` finds it, pass the same image reference to `setup --engine docker --image … --chatgpt`. This also works for remote sessions where Docker's credential helper cannot open the interactive user's registry credentials.
+
+#### Docker Engine inside WSL2
+
+For Docker Engine installed inside WSL2, select the distribution explicitly:
+
+```powershell
+& $sky setup --engine docker --wsl-distro Ubuntu --image $image --chatgpt
+& $sky doctor
+```
+
+This uses `/usr/bin/docker` and `/var/run/docker.sock` inside the selected distribution, without Docker Desktop or a TCP endpoint. The image must already be available there when using its `sha256:<image-id>` without `--pull-image`. The configured WSL user needs permission to access the socket. This first version does not support rootless or custom socket paths. `doctor --wsl-distro Ubuntu` only checks connectivity; run `doctor` without that flag after setup to check the configured isolation. `prepare-image` uses `wslpath` to translate its output and build paths; these paths must be accessible and writable inside the selected distribution. Buildx state is isolated in a temporary directory for the build, without using the user's Docker configuration. After cancellation or engine failures, cleanup has the same limitations as the existing OCI lifecycle; it does not prove that a pending daemon create cannot finish later.
+
+The WSL transport isolates Docker configuration and does not inherit saved Docker credentials or credential helpers. For a private registry, the operator can first authenticate and pull the immutable `repository@sha256:<digest>` using Docker inside the selected distribution, then pass that same reference to Sky setup **without** `--pull-image`. Do not put credentials in Sky's test configuration.
+
+For the manual Windows/WSL integration gate, see [the development guide](DEVELOPMENT.ru.md#wsl-docker-integration-gate).
 
 ### Antigravity CLI worker (experimental)
 
